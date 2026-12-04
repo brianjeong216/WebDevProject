@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Poke the Trout</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: linear-gradient(#4d847d, #1c4146 55%, #0d2326); }
+  canvas { position: fixed; left: 0; top: 0; pointer-events: none; }
+  #bg, #fish { width: 100vw; height: 100vh; }
+  #stage { position: fixed; inset: 0; touch-action: none; cursor: pointer; -webkit-tap-highlight-color: transparent; user-select: none; }
+  #hint { position: fixed; top: 20px; left: 0; right: 0; text-align: center; pointer-events: none;
+          font: 500 15px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing: .02em;
+          color: rgba(230,245,240,.75); text-shadow: 0 1px 4px rgba(0,0,0,.5); transition: opacity .8s; }
+  #back { position: fixed; bottom: 14px; left: 14px; z-index: 5; font: 500 14px system-ui, sans-serif;
+          color: rgba(230,245,240,.6); text-decoration: none; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="fish"></canvas>
+<canvas id="rock"></canvas>
+<div id="stage"></div>
+<div id="hint">Tap the trout</div>
+<a id="back" href="../index.html">&larr; Home</a>
+<script>
+{
+  const bgC = document.getElementById('bg');
+  const fishC = document.getElementById('fish');
+  const rockC = document.getElementById('rock');
+  const stage = document.getElementById('stage');
+  const hint = document.getElementById('hint');
+  const ctx = fishC.getContext('2d');
+
+  let W, H, dpr, R, L, bedY, rock, rockTopFn;
+  let T = null, TH = 0.36;            // pre-rendered trout texture, height/length ratio
+  let fb, fbx, fbW, fbH;              // per-frame fish buffer
+  let caustPat = null;
+
+  function rng(seed) {
+    return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  }
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // ================= WebGL: water, riverbed and boulder =================
+  const GLSL_COMMON = `
+    #ifdef GL_FRAGMENT_PRECISION_HIGH
+    precision highp float;
+    #else
+    precision mediump float;
+    #endif
+    float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+    vec2 hash2(vec2 p){ float n = hash(p); return vec2(n, hash(p + n + 17.1)); }
+    float noise(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3. - 2. * f);
+      return mix(mix(hash(i), hash(i + vec2(1., 0.)), u.x), mix(hash(i + vec2(0., 1.)), hash(i + vec2(1., 1.)), u.x), u.y); }
+    float fbm(vec2 p){ float v = 0., a = .5; for (int i = 0; i < 5; i++) { v += a * noise(p); p = p * 2.03 + vec2(1.7, 9.2); a *= .5; } return v; }
+    float caustic(vec2 uv, float time){
+      vec2 p = mod(uv * 6.28318, 6.28318) - 250.;
+      vec2 i = p; float c = 1.; float inten = .005;
+      for (int n = 0; n < 4; n++) {
+        float t = time * (1. - (3.5 / float(n + 1)));
+        i = p + vec2(cos(t - i.x) + sin(t + i.y), sin(t - i.y) + cos(t + i.x));
+        c += 1. / length(vec2(p.x / (sin(i.x + t) / inten), p.y / (cos(i.y + t) / inten)));
+      }
+      c /= 4.; c = 1.17 - pow(c, 1.4);
+      return pow(abs(c), 8.);
+    }
+    vec3 water(float y){
+      vec3 c = mix(vec3(.30, .52, .50), vec3(.11, .27, .28), smoothstep(0., .6, y));
+      return mix(c, vec3(.05, .13, .15), smoothstep(.5, 1., y));
+    }
+  `;
+
+  const BG_FRAG = GLSL_COMMON + `
+    uniform vec2 uRes; uniform float uTime; uniform float uBed;
+    // nearest-pebble field: x = height (>0 on a stone), yz = position on that stone, w = stone id
+    vec4 pebbles(vec2 p){
+      vec2 n = floor(p), f = fract(p); float best = -9.; vec2 br = vec2(0.); float bid = 0.;
+      for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        vec2 g = vec2(float(i), float(j)); vec2 id = n + g;
+        vec2 r = f - g - hash2(id);
+        float a = hash(id + 2.1) * 6.283; float c = cos(a), s = sin(a);
+        r = vec2(c * r.x - s * r.y, s * r.x + c * r.y);
+        r.x *= .75 + .55 * hash(id + 5.3);
+        float rad = .3 + .26 * hash(id + 7.7);
+        float h = 1. - dot(r, r) / (rad * rad);
+        if (h > best) { best = h; br = r / rad; bid = hash(id + 11.); }
+      }
+      return vec4(best, br, bid);
+    }
+    vec3 stoneCol(float id){
+      vec3 c = vec3(.42, .38, .31);
+      c = mix(c, vec3(.36, .37, .36), step(.35, id));
+      c = mix(c, vec3(.50, .44, .34), step(.6, id));
+      c = mix(c, vec3(.45, .30, .22), step(.8, id));
+      c = mix(c, vec3(.24, .25, .22), step(.9, id));
+      return c * (.75 + .45 * fract(id * 17.3));
+    }
+    vec3 shadeStone(vec4 pb, vec2 sp){
+      vec3 N = normalize(vec3(pb.y, pb.z, sqrt(max(pb.x, 0.)) * 1.3));
+      float lit = max(dot(N, normalize(vec3(-.2, .55, .8))), 0.);
+      vec3 c = stoneCol(pb.w) * (.8 + .35 * fbm(sp * 4. + pb.w * 9.));
+      c = mix(c, vec3(.22, .27, .14), .45 * smoothstep(.5, .85, fbm(sp * 1.7 + pb.w * 5.)) * N.z);
+      return c * (.3 + .9 * lit);
+    }
+    void main(){
+      vec2 uv = gl_FragCoord.xy / uRes; float y = 1. - uv.y; float asp = uRes.x / uRes.y; float x = uv.x * asp;
+      vec3 col = water(y);
+      col *= .92 + .16 * fbm(vec2(x * 1.2, y * 1.5) + vec2(uTime * .015, 0.));
+      // underside of the surface
+      float sm = smoothstep(.08, 0., y);
+      float rip = fbm(vec2(x * 6. + uTime * .05, y * 30. + uTime * .6));
+      col += sm * (.12 + .7 * pow(rip, 2.)) * vec3(.75, .92, .88);
+      // light shafts
+      float rx = x + y * .45;
+      float ray = smoothstep(.45, .85, fbm(vec2(rx * 4., uTime * .12)));
+      col += vec3(.45, .65, .58) * ray * (1. - smoothstep(0., .9, y)) * .28;
+      // distant bank fading into the murk
+      float bank = uBed - .09 - .07 * fbm(vec2(x * 2.2, 7.3));
+      col = mix(col, water(y) * .72 + vec3(0., .015, 0.), smoothstep(bank, bank + .05, y) * .55);
+      // riverbed
+      if (y > uBed - .02) {
+        float d = max(y - uBed, 0.) / (1. - uBed);
+        float Z = 1. / (d + .07);
+        vec2 g = vec2((uv.x - .5) * asp * Z * 1.4, Z * 1.1);
+        vec2 sp = g * 7.;
+        vec3 bed = vec3(.40, .36, .27) * (.75 + .4 * fbm(sp * 6.)) * (.9 + .15 * sin(sp.x * 9. + fbm(sp * 2.) * 6.));
+        vec4 small = pebbles(sp * 2.7 + 13.);
+        bed = mix(bed * mix(.65, 1., smoothstep(-.6, 0., small.x)), shadeStone(small, sp * 2.7), smoothstep(0., .12, small.x));
+        vec4 big = pebbles(sp);
+        bed *= mix(.5, 1., smoothstep(-.7, 0., big.x));
+        bed = mix(bed, shadeStone(big, sp), smoothstep(0., .08, big.x));
+        float c = caustic(g * 1.3, uTime * .45);
+        bed += bed * c * 1.6 + c * vec3(.10, .13, .10);
+        bed *= vec3(.82, 1., .95) * .95;
+        float fog = 1. - exp(-Z * .16);
+        col = mix(col, mix(bed, water(y) * .85, fog), smoothstep(uBed - .02, uBed + .02, y));
+      }
+      col *= 1. - .38 * pow(length(uv - .5) * 1.25, 2.);
+      col += (hash(gl_FragCoord.xy + fract(uTime)) - .5) / 128.;
+      gl_FragColor = vec4(col, 1.);
+    }
+  `;
+
+  const ROCK_FRAG = GLSL_COMMON + `
+    uniform vec2 uRes; uniform float uTime; uniform vec2 uScreen; uniform vec2 uOff; uniform float uScale; uniform vec4 uRock;
+    float rr(float a){ vec2 d = vec2(cos(a), sin(a));
+      return .92 + .26 * (noise(d * 1.2 + 3.) - .5) + .07 * (noise(d * 3.5 + 9.) - .5); }
+    float hf(vec2 q){ float r = rr(atan(q.y, q.x)); float l = length(q) / r;
+      return sqrt(max(0., 1. - l * l)) * .8 + .38 * fbm(q * 1.3 + 1.) + .07 * fbm(q * 5.) + .008 * noise(q * 30.); }
+    void main(){
+      vec2 fc = gl_FragCoord.xy;
+      vec2 q = (fc - uRock.xy) / uRock.zw;
+      q.x /= 1. + .18 * clamp(-q.y, 0., 1.);
+      float r = rr(atan(q.y, q.x)); float len = length(q);
+      float aa = 1.5 / uRock.w;
+      float m = 1. - smoothstep(r - aa, r + aa, len);
+      if (m <= 0.) { gl_FragColor = vec4(0.); return; }
+      float e = 2. / uRock.w;
+      vec3 N = normalize(vec3(hf(q - vec2(e, 0.)) - hf(q + vec2(e, 0.)), hf(q - vec2(0., e)) - hf(q + vec2(0., e)), 2. * e));
+      // the rim of the silhouette turns away from us
+      float rim = smoothstep(r * .8, r, len);
+      N = normalize(mix(N, vec3(q / max(len, 1e-3), .15), rim * .6));
+      vec3 Lg = normalize(vec3(-.35, .85, .45));
+      float dif = max(dot(N, Lg), 0.);
+      vec3 base = mix(vec3(.34, .33, .30), vec3(.46, .43, .37), fbm(q * 2.5 + 7.));
+      base *= .7 + .45 * fbm(q * 6. + 2.);
+      base *= .8 + .35 * smoothstep(.3, .7, fbm(q * 1.6 + 21.));
+      base = mix(base, vec3(.55, .53, .45), .25 * smoothstep(.62, .7, noise(q * 7. + 3.)));   // pale lichen flecks
+      base = mix(base, base * .7, smoothstep(.6, .8, noise(q * 9.)) * .5);
+      float algae = smoothstep(.45, .9, N.y + .6 * (fbm(q * 3. + 11.) - .5)) * smoothstep(-.3, .4, q.y);
+      base = mix(base, vec3(.17, .21, .11) * (.7 + .6 * fbm(q * 14.)), algae * .7);
+      vec3 col = base * (.18 + .9 * dif);
+      col *= mix(.32, 1., smoothstep(-1., .35, q.y));
+      vec2 sp = vec2(uOff.x + fc.x / uScale, uOff.y + (uRes.y - fc.y) / uScale);
+      float c = caustic(sp / 230., uTime * .45);
+      col += (col * .9 + vec3(.04, .05, .04)) * c * smoothstep(-.1, .7, N.y);
+      vec3 Rf = reflect(-Lg, N);
+      col += pow(max(Rf.z, 0.), 20.) * .07;
+      col = mix(col, water(sp.y / uScreen.y), .28);
+      col *= vec3(.85, 1., .96);
+      gl_FragColor = vec4(col * m, m);
+    }
+  `;
+
+  function makeGL(canvas, frag) {
+    const gl = canvas.getContext('webgl', { premultipliedAlpha: true, alpha: true, antialias: false });
+    if (!gl) return null;
+    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s)); return s; };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));
+    gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, frag));
+    gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(pr)); return null; }
+    gl.useProgram(pr);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(pr, 'p');
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const u = {};
+    for (const n of ['uRes', 'uTime', 'uBed', 'uScreen', 'uOff', 'uScale', 'uRock']) u[n] = gl.getUniformLocation(pr, n);
+    return { gl, u, canvas };
+  }
+  const bgGL = makeGL(bgC, BG_FRAG);
+  const rockGL = makeGL(rockC, ROCK_FRAG);
+
+  function drawBg(t) {
+    if (!bgGL) return;
+    const { gl, u } = bgGL;
+    gl.viewport(0, 0, bgC.width, bgC.height);
+    gl.uniform2f(u.uRes, bgC.width, bgC.height);
+    gl.uniform1f(u.uTime, t);
+    gl.uniform1f(u.uBed, bedY / H);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function drawRock(t) {
+    if (!rockGL) return;
+    const { gl, u } = rockGL, s = rock.rs;
+    gl.viewport(0, 0, rockC.width, rockC.height);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform2f(u.uRes, rockC.width, rockC.height);
+    gl.uniform1f(u.uTime, t);
+    gl.uniform2f(u.uScreen, W, H);
+    gl.uniform2f(u.uOff, rock.cx0, rock.cy0);
+    gl.uniform1f(u.uScale, s);
+    gl.uniform4f(u.uRock, (rock.x - rock.cx0) * s, rockC.height - (rock.y - rock.cy0) * s, rock.w / 2 * s, rock.h / 2 * s);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  // Highest opaque rock pixel in a given screen column, so the trout knows where to peek over.
+  function measureRockTop() {
+    const fallback = x => rock.y - rock.h * 0.42;
+    if (!rockGL) return fallback;
+    drawRock(0);
+    const { gl } = rockGL, w = rockC.width, h = rockC.height;
+    const px = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const tops = new Float32Array(w).fill(Infinity);
+    for (let x = 0; x < w; x++) {
+      for (let y = h - 1; y >= 0; y--) if (px[(y * w + x) * 4 + 3] > 200) { tops[x] = rock.cy0 + (h - 1 - y) / rock.rs; break; }
+    }
+    return xCss => { const i = Math.round((xCss - rock.cx0) * rock.rs); return i >= 0 && i < w && isFinite(tops[i]) ? tops[i] : fallback(xCss); };
+  }
+
+  // ================= The trout texture (rendered once) =================
+  const P0 = 0.17;                     // where the tail fin meets the body
+  function prof(p) {                   // [centre, upper half-height, lower half-height] in body lengths
+    const q = clamp((p - P0) / (1 - P0), 0, 1);
+    const s = Math.sin(Math.PI * q);
+    const hU = 0.034 * (1 - q) ** 1.5 + 0.082 * Math.pow(s, 0.62) * (1 - 0.15 * q);
+    const hL = 0.034 * (1 - q) ** 1.5 + 0.088 * Math.pow(s, 0.55);
+    return [0.012 * q ** 4, hU, hL];
+  }
+  const topY = p => { const [c, u] = prof(p); return c - u; };
+  const botY = p => { const [c, , l] = prof(p); return c + l; };
+
+  let filterOK = false;
+  {
+    const t = document.createElement('canvas'); t.width = t.height = 12; const g = t.getContext('2d');
+    g.filter = 'blur(2px)'; g.fillRect(6, 6, 1, 1);
+    filterOK = g.getImageData(3, 6, 1, 1).data[3] > 0;
+  }
+  function soft(f, px, draw) {          // draw something blurred (falls back to unblurred)
+    if (filterOK) { f.filter = `blur(${px}px)`; draw(); f.filter = 'none'; }
+    else { const a = f.globalAlpha; f.globalAlpha = a * 0.6; draw(); f.globalAlpha = a; }
+  }
+
+  function buildTrout() {
+    const Tl = Math.ceil(L * Math.min(dpr, 2)), Th = Math.ceil(Tl * TH);
+    T = document.createElement('canvas'); T.width = Tl; T.height = Th;
+    const f = T.getContext('2d');
+    const U = Tl;                       // pixels per body length
+    const unit = () => f.setTransform(U, 0, 0, U, 0, Th / 2);
+    unit();
+    const r = rng(42);
+
+    function body() {
+      f.beginPath();
+      const n = 120;
+      for (let i = 0; i <= n; i++) { const p = P0 - 0.01 + (1.01 - P0) * i / n; i ? f.lineTo(p, topY(p)) : f.moveTo(p, topY(p)); }
+      for (let i = n; i >= 0; i--) { const p = P0 - 0.01 + (1.01 - P0) * i / n; f.lineTo(p, botY(p)); }
+      f.closePath();
+    }
+    function fin(path, base, colA, colB, rays, spotsN) {
+      f.save(); path(); f.clip();
+      const g = f.createRadialGradient(base[0], base[1], 0, base[0], base[1], rays.len);
+      g.addColorStop(0, colA); g.addColorStop(1, colB);
+      f.fillStyle = g; f.fillRect(-0.1, -0.3, 1.2, 0.6);
+      f.strokeStyle = 'rgba(55,50,32,0.35)'; f.lineWidth = 0.0012;
+      for (let k = 0; k <= rays.n; k++) {
+        const a = rays.a0 + (rays.a1 - rays.a0) * k / rays.n;
+        f.beginPath(); f.moveTo(base[0], base[1]);
+        f.lineTo(base[0] + Math.cos(a) * rays.len, base[1] + Math.sin(a) * rays.len); f.stroke();
+      }
+      f.fillStyle = 'rgba(22,22,15,0.75)';
+      for (let i = 0; i < spotsN; i++) {
+        const a = rays.a0 + (rays.a1 - rays.a0) * r(), d = rays.len * (0.15 + 0.75 * r());
+        f.beginPath(); f.ellipse(base[0] + Math.cos(a) * d, base[1] + Math.sin(a) * d, 0.002 + r() * 0.003, 0.0015 + r() * 0.002, r() * 3, 0, 7); f.fill();
+      }
+      f.restore();
+      f.save(); path(); f.strokeStyle = 'rgba(60,55,35,0.25)'; f.lineWidth = 0.001; f.stroke(); f.restore();
+    }
+    const olive = ['rgba(92,92,60,0.85)', 'rgba(120,118,88,0.35)'];
+    const warm = ['rgba(175,125,95,0.8)', 'rgba(205,175,145,0.3)'];
+
+    // caudal fin
+    fin(() => { f.beginPath(); f.moveTo(0.20, -0.03);
+      f.bezierCurveTo(0.12, -0.045, 0.05, -0.09, 0.006, -0.127);
+      f.quadraticCurveTo(0.03, -0.06, 0.042, 0.0);
+      f.quadraticCurveTo(0.03, 0.06, 0.009, 0.127);
+      f.bezierCurveTo(0.05, 0.09, 0.12, 0.045, 0.20, 0.032); f.closePath(); },
+      [0.19, 0], olive[0], olive[1], { a0: Math.PI - 1.0, a1: Math.PI + 1.0, n: 18, len: 0.22 }, 45);
+    // dorsal fin
+    const d1 = topY(0.635), d0 = topY(0.51);
+    fin(() => { f.beginPath(); f.moveTo(0.645, d1 + 0.012);
+      f.quadraticCurveTo(0.625, d1 - 0.055, 0.575, d1 - 0.085);
+      f.quadraticCurveTo(0.56, d1 - 0.035, 0.52, d0 - 0.012);
+      f.lineTo(0.505, d0 + 0.012); f.closePath(); },
+      [0.6, d1 + 0.01], olive[0], olive[1], { a0: -Math.PI / 2 - 0.9, a1: -Math.PI / 2 + 0.5, n: 12, len: 0.11 }, 14);
+    // adipose fin
+    fin(() => { f.beginPath(); f.moveTo(0.285, topY(0.285) + 0.006);
+      f.quadraticCurveTo(0.275, topY(0.27) - 0.03, 0.238, topY(0.24) - 0.022);
+      f.quadraticCurveTo(0.236, topY(0.24) - 0.004, 0.226, topY(0.226) + 0.004); f.closePath(); },
+      [0.26, topY(0.26)], olive[0], olive[1], { a0: -2, a1: -1.2, n: 0, len: 0.05 }, 4);
+    // anal fin
+    const a1 = botY(0.365), a0 = botY(0.27);
+    const analPath = () => { f.beginPath(); f.moveTo(0.37, a1 - 0.01);
+      f.quadraticCurveTo(0.345, a1 + 0.04, 0.30, a1 + 0.062);
+      f.quadraticCurveTo(0.295, a0 + 0.03, 0.265, a0 + 0.004);
+      f.lineTo(0.28, a0 - 0.01); f.closePath(); };
+    fin(analPath, [0.34, a1 - 0.005], warm[0], warm[1], { a0: Math.PI / 2 - 0.2, a1: Math.PI / 2 + 1.1, n: 10, len: 0.08 }, 0);
+    f.strokeStyle = 'rgba(245,245,235,0.75)'; f.lineWidth = 0.004; f.lineCap = 'round';
+    f.beginPath(); f.moveTo(0.37, a1 - 0.004); f.quadraticCurveTo(0.345, a1 + 0.04, 0.30, a1 + 0.06); f.stroke();
+
+    // ---- body ----
+    f.save(); body(); f.clip();
+    let g = f.createLinearGradient(0, -0.12, 0, 0.12);
+    [[0, '#2c3720'], [0.25, '#525d36'], [0.40, '#8a8c64'], [0.50, '#b5b4a0'], [0.62, '#d8d5c9'], [0.8, '#ece9e0'], [1, '#f4f1ea']]
+      .forEach(([o, c]) => g.addColorStop(o, c));
+    f.fillStyle = g; f.fillRect(0, -0.2, 1.05, 0.4);
+    // darker crown of the head
+    g = f.createRadialGradient(0.93, -0.07, 0, 0.93, -0.07, 0.13);
+    g.addColorStop(0, 'rgba(28,32,18,0.45)'); g.addColorStop(1, 'rgba(28,32,18,0)');
+    f.fillStyle = g; f.fillRect(0.75, -0.2, 0.3, 0.25);
+    // the pink-red lateral band and gill blush
+    g = f.createLinearGradient(0.2, 0, 0.92, 0);
+    g.addColorStop(0, 'rgba(200,85,105,0)'); g.addColorStop(0.15, 'rgba(200,85,105,0.38)');
+    g.addColorStop(0.7, 'rgba(205,85,105,0.55)'); g.addColorStop(1, 'rgba(215,90,105,0.6)');
+    const band = () => { f.beginPath(); for (let p = 0.2; p <= 0.88; p += 0.01) { const y = prof(p)[0] + 0.006; p === 0.2 ? f.moveTo(p, y) : f.lineTo(p, y); } f.stroke(); };
+    f.strokeStyle = g; f.lineWidth = 0.05; f.lineCap = 'round';
+    soft(f, U * 0.012, band);
+    f.fillStyle = 'rgba(210,80,100,0.5)';
+    soft(f, U * 0.01, () => { f.beginPath(); f.ellipse(0.865, 0.022, 0.045, 0.036, 0, 0, 7); f.fill(); });
+    // faint violet iridescence below the band
+    f.strokeStyle = 'rgba(170,170,215,0.14)'; f.lineWidth = 0.025;
+    soft(f, U * 0.01, () => { f.beginPath(); f.moveTo(0.3, 0.04); f.quadraticCurveTo(0.6, 0.05, 0.82, 0.045); f.stroke(); });
+    // spots: dense on the back, sparse below the lateral line
+    f.fillStyle = 'rgba(18,19,12,0.85)';
+    const spot = (x, y, s) => { f.beginPath(); f.ellipse(x, y, s, s * (0.6 + r() * 0.4), r() * 3, 0, 7); f.fill(); };
+    soft(f, U * 0.0008, () => {
+      for (let i = 0; i < 900; i++) {
+        const p = 0.19 + r() * 0.78, v = r() * 2 - 1;
+        const [c, hu, hl] = prof(p);
+        const y = c + (v < 0 ? v * hu : v * hl);
+        let pr = v < -0.15 ? 0.6 : v < 0.25 ? (p < 0.75 ? 0.32 : 0.12) : (p < 0.45 ? 0.2 * (1 - v) : 0.02);
+        if (p > 0.84) pr *= 0.45;
+        if (Math.hypot(p - 0.928, y + 0.01) < 0.03) pr = 0;
+        if (r() < pr * 0.55) spot(p, y, 0.0024 + r() * 0.0036);
+      }
+    });
+    // scales
+    {
+      const k = Math.max(4, U * 0.0085);
+      const pc = document.createElement('canvas'); pc.width = Math.ceil(k); pc.height = Math.ceil(k * 0.7);
+      const pg = pc.getContext('2d');
+      pg.lineWidth = Math.max(0.6, k * 0.08);
+      pg.strokeStyle = 'rgba(0,0,0,0.5)'; pg.beginPath(); pg.arc(pc.width / 2, 0, pc.width / 2, 0.2, Math.PI - 0.2); pg.stroke();
+      pg.strokeStyle = 'rgba(255,255,255,0.4)'; pg.beginPath(); pg.arc(0, pc.height / 2, pc.width / 2, 0.2, Math.PI - 0.2); pg.stroke();
+      pg.beginPath(); pg.arc(pc.width, pc.height / 2, pc.width / 2, 0.2, Math.PI - 0.2); pg.stroke();
+      f.setTransform(1, 0, 0, 1, 0, 0);
+      f.globalAlpha = 0.16; f.fillStyle = f.createPattern(pc, 'repeat'); f.fillRect(0, 0, Tl, Th);
+      // fine grain
+      const nc = document.createElement('canvas'); nc.width = nc.height = 96;
+      const ng = nc.getContext('2d'), id = ng.createImageData(96, 96);
+      for (let i = 0; i < id.data.length; i += 4) { const v = r() * 255; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 255; }
+      ng.putImageData(id, 0, 0);
+      f.globalCompositeOperation = 'overlay'; f.globalAlpha = 0.14;
+      f.fillStyle = f.createPattern(nc, 'repeat'); f.fillRect(0, 0, Tl, Th);
+      f.globalCompositeOperation = 'source-over'; f.globalAlpha = 1;
+      unit();
+    }
+    // lateral line
+    f.fillStyle = 'rgba(45,45,32,0.35)';
+    for (let p = 0.27; p < 0.84; p += 0.006) { f.beginPath(); f.arc(p, prof(p)[0] + 0.003 - 0.01 * Math.sin((p - 0.27) * 5.5), 0.0011, 0, 7); f.fill(); }
+    // light from above, shadow on the belly, rounded edges
+    f.strokeStyle = 'rgba(255,255,240,0.22)'; f.lineWidth = 0.014;
+    soft(f, U * 0.008, () => { f.beginPath(); for (let p = 0.32; p <= 0.86; p += 0.02) { const [c, hu] = prof(p); p === 0.32 ? f.moveTo(p, c - hu * 0.5) : f.lineTo(p, c - hu * 0.5); } f.stroke(); });
+    g = f.createLinearGradient(0, 0.02, 0, 0.12);
+    g.addColorStop(0, 'rgba(10,35,40,0)'); g.addColorStop(1, 'rgba(10,35,40,0.32)');
+    f.fillStyle = g; f.fillRect(0, -0.2, 1.05, 0.4);
+    f.strokeStyle = 'rgba(15,22,12,0.45)'; f.lineWidth = 0.028;
+    soft(f, U * 0.01, () => { body(); f.stroke(); });
+    // gill cover
+    f.lineCap = 'round';
+    f.strokeStyle = 'rgba(40,32,24,0.5)'; f.lineWidth = 0.0024;
+    f.beginPath(); f.moveTo(0.862, -0.045); f.quadraticCurveTo(0.818, 0.012, 0.846, 0.07); f.stroke();
+    f.strokeStyle = 'rgba(255,240,230,0.25)'; f.lineWidth = 0.002;
+    f.beginPath(); f.moveTo(0.866, -0.044); f.quadraticCurveTo(0.823, 0.012, 0.85, 0.068); f.stroke();
+    f.strokeStyle = 'rgba(40,32,24,0.22)'; f.lineWidth = 0.0018;
+    f.beginPath(); f.moveTo(0.892, -0.012); f.quadraticCurveTo(0.872, 0.03, 0.885, 0.06); f.stroke();
+    // mouth & jaw
+    f.strokeStyle = 'rgba(28,22,16,0.7)'; f.lineWidth = 0.003;
+    f.beginPath(); f.moveTo(0.998, 0.016); f.quadraticCurveTo(0.962, 0.03, 0.918, 0.031); f.stroke();
+    f.strokeStyle = 'rgba(220,210,190,0.35)'; f.lineWidth = 0.002;
+    f.beginPath(); f.moveTo(0.985, 0.01); f.quadraticCurveTo(0.955, 0.022, 0.92, 0.024); f.stroke();
+    f.fillStyle = 'rgba(20,18,12,0.6)'; f.beginPath(); f.arc(0.972, -0.007, 0.0028, 0, 7); f.fill();
+    // eye
+    const ex = 0.928, ey = -0.010, er = 0.0145;
+    g = f.createRadialGradient(ex, ey, er, ex, ey, er * 1.8);
+    g.addColorStop(0, 'rgba(0,0,0,0.3)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    f.fillStyle = g; f.beginPath(); f.arc(ex, ey, er * 1.8, 0, 7); f.fill();
+    g = f.createRadialGradient(ex - er * 0.2, ey - er * 0.3, er * 0.1, ex, ey, er);
+    g.addColorStop(0, '#e0bf78'); g.addColorStop(0.55, '#a07a38'); g.addColorStop(1, '#3a2a12');
+    f.fillStyle = g; f.beginPath(); f.arc(ex, ey, er, 0, 7); f.fill();
+    f.fillStyle = '#060504'; f.beginPath(); f.ellipse(ex + er * 0.06, ey + er * 0.02, er * 0.62, er * 0.58, 0, 0, 7); f.fill();
+    f.strokeStyle = 'rgba(18,14,8,0.8)'; f.lineWidth = 0.0016; f.beginPath(); f.arc(ex, ey, er, 0, 7); f.stroke();
+    f.fillStyle = 'rgba(255,255,250,0.85)';
+    soft(f, U * 0.0015, () => { f.beginPath(); f.ellipse(ex - er * 0.32, ey - er * 0.38, er * 0.24, er * 0.16, -0.5, 0, 7); f.fill(); });
+    f.fillStyle = 'rgba(255,255,250,0.4)'; f.beginPath(); f.arc(ex + er * 0.3, ey + er * 0.3, er * 0.08, 0, 7); f.fill();
+    f.restore();
+
+    // fins on the near side, over the body
+    const pb = botY(0.53);
+    const pelvPath = () => { f.beginPath(); f.moveTo(0.545, pb - 0.012); f.quadraticCurveTo(0.52, pb + 0.03, 0.47, pb + 0.05);
+      f.quadraticCurveTo(0.48, pb + 0.02, 0.495, pb - 0.008); f.closePath(); };
+    fin(pelvPath, [0.535, pb - 0.008], warm[0], warm[1], { a0: Math.PI / 2 + 0.3, a1: Math.PI - 0.2, n: 8, len: 0.075 }, 0);
+    f.strokeStyle = 'rgba(245,245,235,0.75)'; f.lineWidth = 0.0035;
+    f.beginPath(); f.moveTo(0.545, pb - 0.01); f.quadraticCurveTo(0.52, pb + 0.03, 0.472, pb + 0.048); f.stroke();
+    const pecPath = () => { f.beginPath(); f.moveTo(0.81, 0.044); f.quadraticCurveTo(0.775, 0.085, 0.735, 0.102);
+      f.quadraticCurveTo(0.72, 0.09, 0.73, 0.078); f.quadraticCurveTo(0.77, 0.062, 0.8, 0.058); f.closePath(); };
+    fin(pecPath, [0.805, 0.05], warm[0], warm[1], { a0: Math.PI / 2 + 0.6, a1: Math.PI + 0.1, n: 10, len: 0.09 }, 0);
+
+    // sit it in the water
+    f.setTransform(1, 0, 0, 1, 0, 0);
+    f.globalCompositeOperation = 'source-atop';
+    f.fillStyle = 'rgba(22,70,70,0.2)'; f.fillRect(0, 0, Tl, Th);
+    f.globalCompositeOperation = 'source-over';
+  }
+
+  // Caustic light pattern that ripples across the fish
+  function buildCaustics() {
+    const n = 160, c = document.createElement('canvas'); c.width = c.height = n;
+    const g = c.getContext('2d'), img = g.createImageData(n, n), r = rng(7), pts = [];
+    for (let i = 0; i < 18; i++) pts.push([r() * n, r() * n]);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      let d1 = 1e9, d2 = 1e9;
+      for (const [px, py] of pts) for (let oy = -1; oy <= 1; oy++) for (let ox = -1; ox <= 1; ox++) {
+        const d = (x - px - ox * n) ** 2 + (y - py - oy * n) ** 2;
+        if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+      }
+      const v = Math.exp(-(Math.sqrt(d2) - Math.sqrt(d1)) / 2.2);
+      const i = (y * n + x) * 4; img.data[i] = 225; img.data[i + 1] = 255; img.data[i + 2] = 230; img.data[i + 3] = v * v * 255;
+    }
+    g.putImageData(img, 0, 0);
+    caustPat = ctx.createPattern(c, 'repeat');
+  }
+
+  // ================= Layout =================
+  function layout() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    fishC.width = Math.round(W * dpr); fishC.height = Math.round(H * dpr);
+    bedY = H * 0.7;
+    R = Math.min(W * 0.19, H * 0.24);
+    L = R * 2.4;
+    const rw = Math.max(R * 3.1, Math.min(W * 0.36, R * 3.7)), rh = R * 2.5;
+    rock = { x: W - rw * 0.4, y: H - rh * 0.36, w: rw, h: rh, rs: Math.min(dpr, 1.5) };
+    rock.cx0 = rock.x - rw * 0.64; rock.cy0 = rock.y - rh * 0.56;
+    const cw = rw * 1.28, ch = Math.min(H - rock.cy0, rh * 1.3);
+    Object.assign(rockC.style, { left: rock.cx0 + 'px', top: rock.cy0 + 'px', width: cw + 'px', height: ch + 'px' });
+    rockC.width = Math.round(cw * rock.rs); rockC.height = Math.round(ch * rock.rs);
+    const bs = (W * H > 1.2e6 ? 0.6 : 0.85) * Math.min(dpr, 1.25);
+    bgC.width = Math.round(W * bs); bgC.height = Math.round(H * bs);
+    if (!rockGL) drawRockFallback();
+    rockTopFn = measureRockTop();
+    buildTrout();
+    fbW = L * 1.25; fbH = L * 0.95;
+    fb = document.createElement('canvas'); fb.width = Math.ceil(fbW * dpr); fb.height = Math.ceil(fbH * dpr);
+    fbx = fb.getContext('2d');
+    if (!fish.x) { fish.x = W * 0.42; fish.y = H * 0.45; fish.tx = fish.x; fish.ty = fish.y; }
+  }
+  function drawRockFallback() {
+    const g = rockC.getContext('2d'); if (!g) return;
+    const s = rock.rs; g.setTransform(s, 0, 0, s, -rock.cx0 * s, -rock.cy0 * s);
+    const gr = g.createLinearGradient(0, rock.y - rock.h / 2, 0, rock.y + rock.h / 2);
+    gr.addColorStop(0, '#5d6151'); gr.addColorStop(1, '#22281f');
+    g.fillStyle = gr; g.beginPath(); g.ellipse(rock.x, rock.y, rock.w / 2, rock.h / 2, 0, 0, 7); g.fill();
+  }
+
+  // ================= State =================
+  const NS = 64;
+  const off = new Float32Array(NS), vel = new Float32Array(NS);
+  const fish = { x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, scale: 1, face: -1, kick: 0, tiltNow: 0,
+    state: 'wander', timer: 0, wanderT: 0, taps: 0, limit: 4, lastTap: -10, finPhase: 0 };
+  window.fish = fish;
+  const motes = [], rings = [];
+  let time = 0;
+
+  for (let i = 0; i < 150; i++) motes.push({ x: Math.random(), y: Math.random(), z: Math.random() ** 1.5, vx: 0, vy: 0, p: Math.random() * 9 });
+
+  // ================= Sound: soft water thumps =================
+  let ac = null;
+  function sfx(kind) {
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      const t = ac.currentTime, len = kind === 'dart' ? 0.55 : 0.2;
+      const buf = ac.createBuffer(1, Math.floor(ac.sampleRate * len), ac.sampleRate), d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, kind === 'dart' ? 1.6 : 3.5);
+      const src = ac.createBufferSource(); src.buffer = buf;
+      const flt = ac.createBiquadFilter(); flt.type = 'lowpass';
+      flt.frequency.setValueAtTime(kind === 'dart' ? 1400 : 420, t);
+      if (kind === 'dart') flt.frequency.exponentialRampToValueAtTime(180, t + len);
+      const gn = ac.createGain(); gn.gain.value = kind === 'dart' ? 0.45 : 0.7;
+      src.connect(flt).connect(gn).connect(ac.destination); src.start(t);
+    } catch (e) {}
+  }
+
+  // ================= Input =================
+  function tilt() { return fish.tiltNow + fish.kick; }
+  function tiltTarget() {
+    if (fish.state === 'hide') return 0;
+    if (fish.state === 'peek') return peekPoint().a;
+    return clamp(Math.atan2(fish.vy, Math.abs(fish.vx) + 60) * 0.5, -0.4, 0.4) * Math.sign(fish.face || 1);
+  }
+  function toLocal(px, py) {
+    const a = tilt(), Ls = L * fish.scale;
+    let x = px - fish.x, y = py - fish.y;
+    const c = Math.cos(-a), s = Math.sin(-a);
+    [x, y] = [x * c - y * s, x * s + y * c];
+    const f = Math.abs(fish.face) < 0.2 ? 0.2 * Math.sign(fish.face || 1) : fish.face;
+    return { p: x / f / Ls + 0.56, y: y / Ls };
+  }
+  function hitFish(px, py) {
+    const l = toLocal(px, py);
+    if (l.p < -0.03 || l.p > 1.05) return false;
+    const [c, hu, hl] = prof(clamp(l.p, P0, 1)), pad = 0.05;
+    return l.y > c - hu - pad && l.y < c + hl + pad;
+  }
+  function pos(e) { return { x: e.clientX, y: e.clientY }; }
+  stage.addEventListener('pointerdown', e => {
+    const p = pos(e);
+    rings.push({ x: p.x, y: p.y, t: 0 });
+    for (const m of motes) {          // stir the water a little
+      const dx = m.x * W - p.x, dy = m.y * H - p.y, d = Math.hypot(dx, dy);
+      if (d < 90) { m.vx += dx / (d + 1) * 40; m.vy += dy / (d + 1) * 40; }
+    }
+    const behind = fish.state === 'hide' || fish.state === 'flee';
+    if (behind) return;
+    if (hitFish(p.x, p.y)) poke(p);
+  });
+
+  function poke(p) {
+    const l = toLocal(p.x, p.y);
+    const i0 = clamp(Math.round(l.p * NS), 0, NS - 1);
+    for (let i = 0; i < NS; i++) vel[i] -= 3.2 * Math.exp(-(((i - i0) / 5) ** 2));
+    const dx = fish.x - p.x, dy = fish.y - p.y, d = Math.hypot(dx, dy) || 1;
+    fish.vx += dx / d * 140; fish.vy += dy / d * 140;
+    fish.kick += (l.y < 0 ? 0.18 : -0.18) * Math.sign(fish.face || 1);
+    fish.lastTap = time;
+    fish.taps++;
+    hint.style.opacity = 0;
+    if (fish.state === 'peek' || fish.taps >= fish.limit) { fish.state = 'flee'; sfx('dart'); }
+    else sfx('tap');
+  }
+
+  // ================= Simulation =================
+  function hidePoint() { return { x: rock.x + rock.w * 0.05, y: rock.y + rock.h * 0.06 }; }
+  // Head over the high point of the rock, body slanting down behind its far slope
+  function peekPoint() {
+    const Ls = L * 0.72, eyeOff = (0.928 - 0.56) * Ls;
+    const ex = rock.x - rock.w * 0.1, tx = ex + eyeOff + 0.45 * Ls;
+    const yEye = rockTopFn(ex) - 0.022 * Ls, yTail = rockTopFn(tx) + 0.15 * Ls;
+    const a = clamp(Math.atan2(yTail - yEye, tx - ex), 0, 0.6);
+    return { x: ex + eyeOff * Math.cos(a), y: yEye + eyeOff * Math.sin(a), a };
+  }
+  function pickWander() {
+    const xmin = L * 0.62, xmax = rock.x - rock.w * 0.5 - L * 0.45;
+    const ymin = H * 0.22, ymax = bedY - L * 0.12;
+    fish.tx = clamp(W * 0.42 + (Math.random() - 0.5) * W * 0.3, xmin, Math.max(xmin, xmax));
+    fish.ty = clamp(H * 0.45 + (Math.random() - 0.5) * H * 0.22, ymin, Math.max(ymin, ymax));
+    fish.wanderT = 2.5 + Math.random() * 3;
+  }
+
+  function step(dt) {
+    time += dt;
+    fish.kick *= Math.exp(-dt * 4);
+    fish.tiltNow += (tiltTarget() - fish.tiltNow) * Math.min(1, dt * 4);
+    if (fish.state === 'wander' && fish.taps > 0 && time - fish.lastTap > 5) { fish.taps--; fish.lastTap = time - 2.5; }
+
+    let maxSpeed = 55, accel = 1.5, targetScale = 1;
+    switch (fish.state) {
+      case 'wander':
+        fish.wanderT -= dt; if (fish.wanderT <= 0) pickWander(); break;
+      case 'flee': {
+        const hp = hidePoint(); fish.tx = hp.x; fish.ty = hp.y;
+        maxSpeed = 1100; accel = 8; targetScale = 0.72;
+        if (Math.hypot(fish.x - hp.x, fish.y - hp.y) < R * 0.25) { fish.state = 'hide'; fish.timer = 3 + Math.random() * 2; }
+        break;
+      }
+      case 'hide':
+        targetScale = 0.72; maxSpeed = 50;
+        fish.timer -= dt; if (fish.timer <= 0) { fish.state = 'peek'; fish.timer = 4.5; }
+        break;
+      case 'peek': {
+        const pp = peekPoint(); fish.tx = pp.x; fish.ty = pp.y;
+        targetScale = 0.72; maxSpeed = 160; accel = 3;
+        if (Math.hypot(fish.x - pp.x, fish.y - pp.y) < 12) fish.timer -= dt;
+        if (fish.timer <= 0) { fish.state = 'wander'; fish.taps = 0; fish.limit = 3 + Math.floor(Math.random() * 3); pickWander(); }
+        break;
+      }
+    }
+
+    const dx = fish.tx - fish.x, dy = fish.ty - fish.y, d = Math.hypot(dx, dy);
+    const desired = Math.min(maxSpeed, d * 1.4);
+    const dvx = d > 0.5 ? dx / d * desired : 0, dvy = d > 0.5 ? dy / d * desired : 0;
+    fish.vx += (dvx - fish.vx) * Math.min(1, accel * dt);
+    fish.vy += (dvy - fish.vy) * Math.min(1, accel * dt);
+    if (fish.state === 'wander') fish.vy += Math.sin(time * 0.9) * 4 * dt;
+    fish.x += fish.vx * dt; fish.y += fish.vy * dt;
+    fish.scale += (targetScale - fish.scale) * Math.min(1, dt * 3);
+
+    const speed = Math.hypot(fish.vx, fish.vy);
+    fish.finPhase += dt * (7 + speed * 0.03);
+    // trout hold station facing upstream (left); they turn only to dart off
+    let want = fish.face < 0 ? -1 : 1;
+    if (fish.state === 'hide' || fish.state === 'peek') want = -1;
+    else if (fish.state === 'flee') want = Math.abs(fish.vx) > 30 ? Math.sign(fish.vx) : want;
+    else if (fish.vx > 35) want = 1; else if (fish.vx < -12) want = -1;
+    fish.face += (want - fish.face) * Math.min(1, dt * 6);
+    if (Math.abs(fish.face) < 0.03) fish.face = want * 0.03;
+
+    // flesh ripples along the body after a poke
+    for (let i = 0; i < NS; i++) {
+      const l = off[i > 0 ? i - 1 : i], r = off[i < NS - 1 ? i + 1 : i];
+      vel[i] += (-90 * off[i] + 1500 * (l + r - 2 * off[i]) - 6 * vel[i]) * dt;
+    }
+    for (let i = 0; i < NS; i++) off[i] = clamp(off[i] + vel[i] * dt, -0.3, 0.3);
+
+    // drifting particles carried by the current
+    for (const m of motes) {
+      m.x += (m.vx + 6 + m.z * 16) * dt / W; m.y += (m.vy + Math.sin(time * 0.4 + m.p) * 3) * dt / H;
+      m.vx *= Math.exp(-dt * 2); m.vy *= Math.exp(-dt * 2);
+      if (fish.state === 'flee') {
+        const ddx = m.x * W - fish.x, ddy = m.y * H - fish.y, dd = Math.hypot(ddx, ddy);
+        if (dd < L * 0.5) { m.vx += fish.vx * 0.02; m.vy += ddy / (dd + 1) * 20; }
+      }
+      if (m.x > 1.05) { m.x = -0.05; m.y = Math.random(); }
+      if (m.y < -0.05) m.y = 1.05; if (m.y > 1.05) m.y = -0.05;
+    }
+    for (let i = rings.length - 1; i >= 0; i--) { rings[i].t += dt; if (rings[i].t > 0.6) rings.splice(i, 1); }
+  }
+
+  // ================= Drawing =================
+  function drawFish() {
+    const g = fbx, s = fish.scale, Ls = L * s;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalCompositeOperation = 'source-over';
+    g.clearRect(0, 0, fb.width, fb.height);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.translate(fbW / 2, fbH / 2);
+    g.rotate(tilt());
+    g.scale(fish.face, 1);
+    const hh = Ls * TH / 2;
+    const speed = Math.hypot(fish.vx, fish.vy);
+    const amp = 0.3 + Math.min(0.55, speed / 700);
+    const sw = T.width / NS;
+    let xr = (1 - 0.56) * Ls;
+    for (let j = NS - 1; j >= 0; j--) {
+      const p = (j + 0.5) / NS;
+      let w = Ls / NS;
+      if (p < 0.5) { const e = (0.5 - p) / 0.5; w *= Math.cos(amp * Math.sin(fish.finPhase - 5 * (0.5 - p)) * e * e); }
+      const k = 1 + off[j];
+      const bob = Math.sin(fish.finPhase * 0.5 + p * 3) * 0.003 * Ls;
+      const xl = xr - w;
+      g.drawImage(T, j * sw, 0, sw, T.height, xl, -hh * k + bob, w + 0.8, 2 * hh * k);
+      xr = xl;
+    }
+    // dappled light over the fish
+    if (caustPat) {
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.globalCompositeOperation = 'source-atop';
+      const ox = (fish.x - fbW / 2) * dpr, oy = (fish.y - fbH / 2) * dpr;
+      for (const [sx, sy, sc, a] of [[18, 9, 1.6, 0.16], [-13, 14, 2.1, 0.12]]) {
+        caustPat.setTransform(new DOMMatrix().translate(-ox + time * sx * dpr, -oy + time * sy * dpr).scale(sc * dpr));
+        g.globalAlpha = a; g.fillStyle = caustPat; g.fillRect(0, 0, fb.width, fb.height);
+      }
+      g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
+    }
+    ctx.drawImage(fb, fish.x - fbW / 2, fish.y - fbH / 2, fbW, fbH);
+  }
+
+  function drawShadow() {
+    if (fish.state !== 'wander') return;
+    const sy = bedY + (H - bedY) * 0.3, h = sy - fish.y;
+    const a = clamp(0.32 - h / H * 0.35, 0.05, 0.3);
+    ctx.save(); ctx.translate(fish.x + 10, sy); ctx.scale(1, 0.14);
+    const rad = L * 0.5 * (1 + h / H);
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rad);
+    g.addColorStop(0, `rgba(5,18,15,${a})`); g.addColorStop(1, 'rgba(5,18,15,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, rad, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawMotes(near) {
+    for (const m of motes) {
+      if ((m.z > 0.75) !== near) continue;
+      const x = m.x * W, y = m.y * H;
+      const sz = 0.5 + m.z * 2.2, a = 0.08 + m.z * 0.3;
+      if (m.z > 0.9) {
+        const r = sz * 3, g = ctx.createRadialGradient(x, y, 0, x, y, r);
+        g.addColorStop(0, `rgba(215,225,200,${a * 0.5})`); g.addColorStop(1, 'rgba(215,225,200,0)');
+        ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+      } else {
+        ctx.fillStyle = `rgba(215,225,200,${a})`; ctx.beginPath(); ctx.arc(x, y, sz, 0, 7); ctx.fill();
+      }
+    }
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    for (let i = 0; i < 3; i++) step(dt / 3);
+    drawBg(time);
+    drawRock(time);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    drawMotes(false);
+    drawShadow();
+    drawFish();
+    drawMotes(true);
+    for (const r of rings) {
+      ctx.strokeStyle = `rgba(225,240,232,${0.3 * (1 - r.t / 0.6)})`; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(r.x, r.y, 6 + r.t * 50, 0, 7); ctx.stroke();
+    }
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('resize', () => { layout(); if (fish.state === 'wander') pickWander(); });
+  layout();
+  buildCaustics();
+  pickWander();
+  let last = performance.now();
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
