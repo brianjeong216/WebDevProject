@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-<title>Poke the Blob</title>
+<title>Poke the Trout</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #062a44; }
   canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer;
@@ -17,7 +17,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hint">Tap the blob!</div>
+<div id="hint">Tap the trout!</div>
 <a id="back" href="../index.html">&larr; Home</a>
 <script>
 (() => {
@@ -35,7 +35,7 @@
     tx: 0, ty: 0, scale: 1,
     state: 'wander', timer: 0, wanderT: 0,
     taps: 0, limit: 4, lastTap: -10, ouch: 0,
-    look: { x: 0, y: 0 }, finPhase: 0,
+    look: { x: 0, y: 0 }, finPhase: 0, face: 1,
   };
   const bubbles = [];
   const ripples = [];
@@ -49,7 +49,7 @@
     W = window.innerWidth; H = window.innerHeight;
     cv.width = W * dpr; cv.height = H * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    R = Math.min(W, H) * 0.17;
+    R = Math.min(W * 0.19, H * 0.24);
     const rw = Math.max(R * 3, Math.min(W * 0.34, R * 3.6));
     const rh = R * 2.3;
     rock = { x: W - rw * 0.42, y: H - rh * 0.42, w: rw, h: rh };
@@ -97,11 +97,12 @@
       if (inRock) { rockShake = 1; boing(0.6); if (blob.state === 'peek') goHide(); }
       return;
     }
-    if (d < R * blob.scale * 1.15) poke(p, dx, dy, d);
+    if (hitTrout(p.x, p.y)) poke(p, dx, dy, d);
   });
 
   function poke(p, dx, dy, d) {
-    const ang = Math.atan2(dy, dx);
+    const lp = toLocal(p.x, p.y);
+    const ang = Math.atan2(lp.y / 0.4, lp.x);
     const strength = 0.55;
     for (let i = 0; i < N; i++) {
       const a = (i / N) * Math.PI * 2;
@@ -133,7 +134,7 @@
 
   // ---------- Simulation ----------
   function hidePoint() { return { x: rock.x + rock.w * 0.05, y: rock.y + rock.h * 0.08 }; }
-  function peekPoint() { return { x: rock.x - rock.w * 0.12, y: rock.top + R * 0.12 }; }
+  function peekPoint() { return { x: rock.x + rock.w * 0.02, y: rock.top + R * 0.0 }; }
 
   function pickWander() {
     const rx = Math.min(W * 0.22, W / 2 - R * 1.4);
@@ -141,6 +142,8 @@
     const a = Math.random() * Math.PI * 2, m = Math.sqrt(Math.random());
     blob.tx = W / 2 + Math.cos(a) * rx * m;
     blob.ty = H / 2 + Math.sin(a) * Math.max(ry, 0) * m;
+    // keep the big fish clear of the rock while it's relaxed
+    blob.tx = Math.max(R * 1.3, Math.min(blob.tx, rock.x - rock.w / 2 - R * 1.1));
     blob.wanderT = 1.8 + Math.random() * 2.2;
   }
 
@@ -200,6 +203,9 @@
 
     const speed = Math.hypot(blob.vx, blob.vy);
     blob.finPhase += dt * (5 + speed * 0.05);
+    const wantFace = (blob.state === 'hide' || blob.state === 'peek') ? -1 : (Math.abs(blob.vx) > 12 ? Math.sign(blob.vx) : blob.face < 0 ? -1 : 1);
+    blob.face += (wantFace - blob.face) * Math.min(1, dt * 5);
+    if (Math.abs(blob.face) < 0.02) blob.face = wantFace * 0.02;
 
     // swim pulse drives the membrane
     const pulse = blob.state === 'flee' ? 0.05 : 0.018;
@@ -228,7 +234,7 @@
     blob.look.y += (ly - blob.look.y) * Math.min(1, dt * 8);
 
     // bubbles & ripples
-    if (Math.random() < dt * 1.2 && blob.state === 'wander') spawnBubble(blob.x + (Math.random() - .5) * R, blob.y - R * 0.8, false);
+    if (Math.random() < dt * 1.2 && blob.state === 'wander') spawnBubble(blob.x + blob.face * R * blob.scale, blob.y, false);
     for (let i = bubbles.length - 1; i >= 0; i--) {
       const b = bubbles[i];
       b.y -= b.v * dt; b.x += Math.sin(time * 3 + b.p) * 12 * dt; b.life -= dt;
@@ -243,23 +249,48 @@
   }
 
   // ---------- Drawing ----------
-  function shape() {
-    const pts = [];
-    const s = R * blob.scale;
+  // The trout is drawn in local coordinates: nose points to +x, s = half its body length.
+  const spots = [];
+  for (let i = 0; i < 46; i++) {
+    const t = Math.random() * 1.75 - 0.95;              // along the body
+    spots.push({ t, v: -Math.random() * 0.9 + 0.15, r: 0.012 + Math.random() * 0.016 });
+  }
+
+  function halfHeight(t) { // body half-height at position t (-1 tail .. 1 nose), in units of s
+    return 0.34 * Math.sqrt(Math.max(0, 1 - ((t - 0.2) / 1.2) ** 2)) + 0.035;
+  }
+  function bend(t) {       // side-to-side swim wave, bigger toward the tail
     const speed = Math.hypot(blob.vx, blob.vy);
-    const stretch = Math.min(0.28, speed / 2200);
-    const dir = Math.atan2(blob.vy, blob.vx);
-    const cd = Math.cos(dir), sd = Math.sin(dir);
-    const breathe = 1 + Math.sin(time * 2) * 0.02;
+    const amp = 0.035 + Math.min(0.06, speed / 9000);
+    return Math.sin(blob.finPhase - t * 2.2) * amp * (1 - t) * 0.5;
+  }
+  function tilt() { if (blob.state === 'hide' || blob.state === 'peek') return 0; return Math.max(-0.45, Math.min(0.45, Math.atan2(blob.vy, Math.abs(blob.vx) + 40) * 0.6)); }
+
+  function toLocal(px, py) {
+    const s = R * blob.scale, a = tilt();
+    let x = px - blob.x, y = py - blob.y;
+    const c = Math.cos(-a), sn = Math.sin(-a);
+    [x, y] = [x * c - y * sn, x * sn + y * c];
+    return { x: x / (blob.face || 1e-3) / s, y: y / s };
+  }
+  function hitTrout(px, py) {
+    const l = toLocal(px, py);
+    if (Math.abs(blob.face) < 0.15) return Math.hypot(px - blob.x, py - blob.y) < R * blob.scale * 0.5;
+    return (l.x / 1.25) ** 2 + (l.y / 0.52) ** 2 < 1;
+  }
+
+  function shape(s) {
+    const pts = [];
+    const speed = Math.hypot(blob.vx, blob.vy);
+    const st = Math.min(0.18, speed / 3500);
     for (let i = 0; i < N; i++) {
       const a = (i / N) * Math.PI * 2;
-      const rr = s * (1 + off[i]) * breathe;
-      let x = Math.cos(a) * rr, y = Math.sin(a) * rr * 0.92;
-      // squash & stretch along the swim direction
-      const u = x * cd + y * sd, v = -x * sd + y * cd;
-      const u2 = u * (1 + stretch), v2 = v * (1 - stretch * 0.6);
-      x = u2 * cd - v2 * sd; y = u2 * sd + v2 * cd;
-      pts.push({ x: blob.x + x, y: blob.y + y });
+      const t = Math.cos(a);
+      let y = Math.sin(a) * halfHeight(t) * (Math.sin(a) > 0 ? 1.08 : 1);
+      const k = 1 + off[i];
+      const x = t * k * (1 + st);
+      y = (y * k + bend(t)) * (1 - st * 0.5);
+      pts.push({ x: x * s, y: y * s });
     }
     return pts;
   }
@@ -267,8 +298,7 @@
   function smoothPath(pts) {
     ctx.beginPath();
     const n = pts.length;
-    let mx = (pts[n - 1].x + pts[0].x) / 2, my = (pts[n - 1].y + pts[0].y) / 2;
-    ctx.moveTo(mx, my);
+    ctx.moveTo((pts[n - 1].x + pts[0].x) / 2, (pts[n - 1].y + pts[0].y) / 2);
     for (let i = 0; i < n; i++) {
       const p = pts[i], q = pts[(i + 1) % n];
       ctx.quadraticCurveTo(p.x, p.y, (p.x + q.x) / 2, (p.y + q.y) / 2);
@@ -278,40 +308,40 @@
 
   function drawBackground() {
     const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, '#1b8fbf'); g.addColorStop(0.55, '#0b4f7a'); g.addColorStop(1, '#062a44');
+    g.addColorStop(0, '#2a9fb5'); g.addColorStop(0.55, '#14607a'); g.addColorStop(1, '#0a3346');
     ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
 
-    // light rays
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     for (let i = 0; i < 5; i++) {
       const x = W * (0.1 + i * 0.22) + Math.sin(time * 0.3 + i) * 40;
       const rg = ctx.createLinearGradient(0, 0, 0, H * 0.8);
-      rg.addColorStop(0, 'rgba(180,230,255,0.10)'); rg.addColorStop(1, 'rgba(180,230,255,0)');
+      rg.addColorStop(0, 'rgba(200,240,230,0.10)'); rg.addColorStop(1, 'rgba(200,240,230,0)');
       ctx.fillStyle = rg;
       ctx.beginPath(); ctx.moveTo(x - 30, 0); ctx.lineTo(x + 30, 0); ctx.lineTo(x + 160, H * 0.8); ctx.lineTo(x + 40, H * 0.8); ctx.fill();
     }
     ctx.restore();
 
-    // floating specks
-    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.fillStyle = 'rgba(255,255,255,0.22)';
     for (const m of motes) { ctx.beginPath(); ctx.arc(m.x * W, m.y * H, m.s, 0, 7); ctx.fill(); }
 
-    // sand
+    // pebbly riverbed
     const sy = H - Math.min(H * 0.1, 90);
-    ctx.fillStyle = '#c9a86a';
+    ctx.fillStyle = '#a8946a';
     ctx.beginPath(); ctx.moveTo(0, H);
     for (let x = 0; x <= W + 20; x += 20) ctx.lineTo(x, sy + Math.sin(x * 0.012) * 10);
     ctx.lineTo(W, H); ctx.fill();
-    ctx.fillStyle = 'rgba(0,0,0,0.08)';
-    ctx.fillRect(0, sy + 20, W, H);
+    ctx.fillStyle = 'rgba(70,60,45,0.35)';
+    for (let i = 0; i < 26; i++) {
+      const x = (i * 97.3) % W, y = sy + 22 + ((i * 37) % 50);
+      ctx.beginPath(); ctx.ellipse(x, y, 7 + (i % 4) * 3, 4 + (i % 3) * 2, 0, 0, 7); ctx.fill();
+    }
 
-    // seaweed on the left
     for (let k = 0; k < 4; k++) seaweed(W * 0.06 + k * 26, sy + 8, H * (0.25 + (k % 2) * 0.1), k);
   }
 
   function seaweed(x, y, h, k) {
-    ctx.strokeStyle = k % 2 ? '#2f9e5a' : '#3bb86a';
+    ctx.strokeStyle = k % 2 ? '#2f8a4a' : '#3ba65c';
     ctx.lineWidth = 9; ctx.lineCap = 'round';
     ctx.beginPath(); ctx.moveTo(x, y);
     for (let i = 1; i <= 10; i++) {
@@ -321,97 +351,120 @@
     ctx.stroke();
   }
 
-  function drawFins(s) {
-    const flap = Math.sin(blob.finPhase) * 0.5;
-    ctx.fillStyle = '#c86fc9';
-    for (const side of [-1, 1]) {
-      ctx.save();
-      ctx.translate(blob.x + side * s * 0.88, blob.y + s * 0.15);
-      ctx.rotate(side * (0.5 + flap));
-      ctx.beginPath(); ctx.ellipse(side * s * 0.22, 0, s * 0.3, s * 0.13, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.restore();
-    }
+  function fin(x, y, pts, rot, color) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.moveTo(0, 0);
+    for (const [a, b] of pts) ctx.lineTo(a, b);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
   }
 
-  function drawBlob() {
+  function drawTrout() {
     const s = R * blob.scale;
-    // shadow on sand
     if (blob.state === 'wander') {
       ctx.fillStyle = 'rgba(0,0,0,0.12)';
-      ctx.beginPath(); ctx.ellipse(blob.x, H - Math.min(H * 0.1, 90) + 20, s * 0.9, s * 0.15, 0, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(blob.x, H - Math.min(H * 0.1, 90) + 20, s * 1.2, s * 0.12, 0, 0, 7); ctx.fill();
     }
-    drawFins(s);
-    const pts = shape();
-    smoothPath(pts);
-    const g = ctx.createRadialGradient(blob.x - s * .35, blob.y - s * .45, s * .1, blob.x, blob.y, s * 1.25);
-    const flash = blob.ouch;
-    g.addColorStop(0, `rgb(${255},${Math.round(200 - flash * 40)},${Math.round(240 - flash * 60)})`);
-    g.addColorStop(0.6, `rgb(${Math.round(235 + flash * 20)},${Math.round(120 - flash * 30)},${Math.round(215 - flash * 60)})`);
-    g.addColorStop(1, '#8b3fa8');
-    ctx.fillStyle = g; ctx.fill();
-    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(90,20,110,0.35)'; ctx.stroke();
+    ctx.save();
+    ctx.translate(blob.x, blob.y);
+    ctx.rotate(tilt());
+    ctx.scale(blob.face, 1);
 
-    // shine
-    ctx.fillStyle = 'rgba(255,255,255,0.45)';
-    ctx.beginPath(); ctx.ellipse(blob.x - s * .4, blob.y - s * .5, s * .22, s * .12, -0.6, 0, 7); ctx.fill();
-    ctx.beginPath(); ctx.arc(blob.x - s * .15, blob.y - s * .66, s * .05, 0, 7); ctx.fill();
+    const finCol = 'rgba(120,120,70,0.9)';
+    const wag = Math.sin(blob.finPhase) * 0.45;
+    // tail (forked, spotted)
+    const tx = -0.97 * s, ty = bend(-0.97) * s;
+    ctx.save(); ctx.translate(tx, ty); ctx.rotate(wag - bend(-0.97) * 3);
+    ctx.fillStyle = '#7f8150';
+    ctx.beginPath();
+    ctx.moveTo(0.06 * s, 0);
+    ctx.quadraticCurveTo(-0.15 * s, -0.12 * s, -0.42 * s, -0.36 * s);
+    ctx.quadraticCurveTo(-0.32 * s, 0, -0.42 * s, 0.36 * s);
+    ctx.quadraticCurveTo(-0.15 * s, 0.12 * s, 0.06 * s, 0);
+    ctx.fill();
+    ctx.fillStyle = '#2b2a1c';
+    for (let i = 0; i < 9; i++) { ctx.beginPath(); ctx.arc(-(0.1 + (i % 3) * 0.09) * s, ((i * 0.13) % 0.5 - 0.25) * s, 0.018 * s, 0, 7); ctx.fill(); }
+    ctx.restore();
+
+    // fins behind the body
+    const flap = Math.sin(blob.finPhase * 1.3) * 0.25;
+    fin(0.05 * s, -0.36 * s + bend(0.05) * s, [[-0.1 * s, -0.24 * s], [-0.34 * s, -0.2 * s], [-0.36 * s, 0.02 * s]], 0.05, finCol); // dorsal
+    fin(-0.58 * s, -0.2 * s + bend(-0.58) * s, [[-0.06 * s, -0.08 * s], [-0.12 * s, 0.01 * s]], 0, finCol);                       // adipose
+    fin(-0.42 * s, 0.24 * s + bend(-0.42) * s, [[-0.06 * s, 0.17 * s], [-0.26 * s, 0.12 * s], [-0.2 * s, -0.02 * s]], 0, finCol);  // anal
+    fin(-0.05 * s, 0.33 * s, [[-0.06 * s, 0.16 * s], [-0.2 * s, 0.1 * s]], 0.1 + flap * 0.5, finCol);                              // pelvic
+
+    // body
+    const pts = shape(s);
+    smoothPath(pts);
+    ctx.save();
+    ctx.clip();
+    const g = ctx.createLinearGradient(0, -0.4 * s, 0, 0.42 * s);
+    g.addColorStop(0, '#4f6431'); g.addColorStop(0.32, '#8e9a5c'); g.addColorStop(0.5, '#c9ccb0');
+    g.addColorStop(0.72, '#eeeadc'); g.addColorStop(1, '#fbf8f0');
+    ctx.fillStyle = g; ctx.fillRect(-1.6 * s, -0.8 * s, 3.2 * s, 1.6 * s);
+    // the rainbow's pink side stripe
+    ctx.strokeStyle = 'rgba(232,110,135,0.75)'; ctx.lineWidth = 0.13 * s; ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (let t = -1; t <= 0.62; t += 0.05) { const y = 0.03 * s + bend(t) * s; t === -1 ? ctx.moveTo(t * s, y) : ctx.lineTo(t * s, y); }
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,120,150,0.35)';
+    ctx.beginPath(); ctx.ellipse(0.55 * s, 0.06 * s, 0.18 * s, 0.12 * s, 0, 0, 7); ctx.fill();
+    // spots
+    ctx.fillStyle = '#26281a';
+    for (const sp of spots) {
+      const h = halfHeight(sp.t);
+      ctx.beginPath(); ctx.arc(sp.t * s, (sp.v * h + bend(sp.t)) * s, sp.r * s, 0, 7); ctx.fill();
+    }
+    // shine + ouch flush
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.beginPath(); ctx.ellipse(0.1 * s, -0.17 * s, 0.45 * s, 0.05 * s, -0.05, 0, 7); ctx.fill();
+    if (blob.ouch > 0) { ctx.fillStyle = `rgba(255,70,90,${blob.ouch * 0.3})`; ctx.fillRect(-1.6 * s, -0.8 * s, 3.2 * s, 1.6 * s); }
+    ctx.restore();
+    smoothPath(pts);
+    ctx.lineWidth = 2.5; ctx.strokeStyle = 'rgba(40,45,20,0.45)'; ctx.stroke();
+
+    // gill cover
+    ctx.strokeStyle = 'rgba(60,50,30,0.5)'; ctx.lineWidth = 0.025 * s;
+    ctx.beginPath(); ctx.arc(0.32 * s, 0.03 * s, 0.24 * s, -0.9, 0.95); ctx.stroke();
+    // pectoral fin, in front of the body
+    fin(0.28 * s, 0.16 * s, [[-0.1 * s, 0.13 * s], [-0.26 * s, 0.1 * s]], flap, 'rgba(200,170,120,0.9)');
 
     drawFace(s);
+    ctx.restore();
   }
 
   function drawFace(s) {
-    const ex = s * 0.32, ey = -s * 0.12;
-    const lx = blob.look.x * s * 0.08, ly = blob.look.y * s * 0.08;
-    const cx = blob.x + lx * 0.6, cy = blob.y + ly * 0.6;
     const hurt = time - blob.lastTap < 0.35;
     const scared = blob.state === 'flee' || blob.state === 'hide' || blob.state === 'peek';
     const grumpy = !scared && blob.taps >= blob.limit - 1 && blob.taps > 0;
-
+    const ex = 0.66 * s, ey = -0.07 * s, er = (scared ? 0.095 : 0.08) * s;
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-    for (const side of [-1, 1]) {
-      const x = cx + side * ex, y = cy + ey;
-      if (hurt) {
-        // squeezed shut > <
-        ctx.strokeStyle = '#3a1046'; ctx.lineWidth = s * 0.06;
-        ctx.beginPath();
-        ctx.moveTo(x - side * s * 0.1, y - s * 0.08);
-        ctx.lineTo(x + side * s * 0.06, y);
-        ctx.lineTo(x - side * s * 0.1, y + s * 0.08);
-        ctx.stroke();
-        continue;
-      }
-      const er = s * (scared ? 0.17 : 0.15);
-      ctx.fillStyle = '#fff';
-      ctx.beginPath(); ctx.ellipse(x, y, er, er * 1.12, 0, 0, 7); ctx.fill();
-      const pr = scared ? er * 0.35 : er * 0.55;
-      ctx.fillStyle = '#2a0b33';
-      ctx.beginPath(); ctx.arc(x + lx, y + ly, pr, 0, 7); ctx.fill();
-      ctx.fillStyle = '#fff';
-      ctx.beginPath(); ctx.arc(x + lx - pr * .35, y + ly - pr * .35, pr * .35, 0, 7); ctx.fill();
-      if (grumpy) {
-        // angry brow
-        ctx.strokeStyle = '#3a1046'; ctx.lineWidth = s * 0.05;
-        ctx.beginPath(); ctx.moveTo(x - side * er, y - er * 1.4); ctx.lineTo(x + side * er * 0.6, y - er * 0.95); ctx.stroke();
-      }
-    }
 
-    // cheeks
-    ctx.fillStyle = `rgba(255,90,140,${0.35 + blob.ouch * 0.4})`;
-    for (const side of [-1, 1]) { ctx.beginPath(); ctx.ellipse(cx + side * s * 0.52, cy + s * 0.12, s * 0.1, s * 0.06, 0, 0, 7); ctx.fill(); }
-
-    // mouth
-    const my = cy + s * 0.2;
-    ctx.strokeStyle = '#3a1046'; ctx.lineWidth = s * 0.05; ctx.fillStyle = '#5a1530';
-    ctx.beginPath();
-    if (scared || hurt) {
-      ctx.ellipse(cx, my + s * 0.03, s * 0.07, s * 0.09, 0, 0, 7); ctx.fill();
-    } else if (grumpy) {
-      ctx.moveTo(cx - s * .1, my + s * .05); ctx.quadraticCurveTo(cx, my - s * .04, cx + s * .1, my + s * .05); ctx.stroke();
-    } else if (blob.taps > 0) {
-      ctx.moveTo(cx - s * .08, my + s * .02); ctx.lineTo(cx + s * .08, my + s * .02); ctx.stroke();
+    if (hurt) {
+      ctx.strokeStyle = '#1d1a10'; ctx.lineWidth = 0.035 * s;
+      ctx.beginPath(); ctx.moveTo(ex - 0.07 * s, ey - 0.06 * s); ctx.lineTo(ex + 0.04 * s, ey); ctx.lineTo(ex - 0.07 * s, ey + 0.06 * s); ctx.stroke();
     } else {
-      ctx.moveTo(cx - s * .12, my); ctx.quadraticCurveTo(cx, my + s * .12, cx + s * .12, my); ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(ex, ey, er * 1.15, 0, 7); ctx.fill();
+      ctx.fillStyle = '#d9a63a';
+      ctx.beginPath(); ctx.arc(ex, ey, er, 0, 7); ctx.fill();
+      const lx = blob.look.x * blob.face * er * 0.35, ly = blob.look.y * er * 0.35;
+      ctx.fillStyle = '#111';
+      ctx.beginPath(); ctx.arc(ex + lx, ey + ly, er * (scared ? 0.4 : 0.6), 0, 7); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(ex + lx + er * 0.2, ey + ly - er * 0.25, er * 0.2, 0, 7); ctx.fill();
+      if (grumpy) {
+        ctx.strokeStyle = '#1d1a10'; ctx.lineWidth = 0.03 * s;
+        ctx.beginPath(); ctx.moveTo(ex - er * 1.3, ey - er * 1.7); ctx.lineTo(ex + er * 1.1, ey - er * 1.05); ctx.stroke();
+      }
     }
+    // mouth at the nose
+    ctx.strokeStyle = '#3a2a1c'; ctx.lineWidth = 0.025 * s; ctx.fillStyle = '#5a2a2a';
+    ctx.beginPath();
+    if (scared || hurt) { ctx.ellipse(0.95 * s, 0.07 * s, 0.04 * s, 0.055 * s, 0, 0, 7); ctx.fill(); }
+    else if (grumpy) { ctx.moveTo(0.99 * s, 0.05 * s); ctx.quadraticCurveTo(0.9 * s, 0.03 * s, 0.82 * s, 0.11 * s); ctx.stroke(); }
+    else { ctx.moveTo(0.99 * s, 0.05 * s); ctx.quadraticCurveTo(0.9 * s, 0.13 * s, 0.8 * s, 0.07 * s); ctx.stroke(); }
   }
 
   function drawRock() {
@@ -460,7 +513,7 @@
     const sub = 3;
     for (let i = 0; i < sub; i++) step(dt / sub);
     drawBackground();
-    drawBlob();
+    drawTrout();
     drawRock();       // drawn after the blob so it can hide behind it
     drawBubbles();
     requestAnimationFrame(frame);
