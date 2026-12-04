@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Poke the Blob</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #062a44; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer;
+           -webkit-tap-highlight-color: transparent; user-select: none; }
+  #hint { position: fixed; top: 18px; left: 0; right: 0; text-align: center; pointer-events: none;
+          font: 600 18px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; color: rgba(255,255,255,.85);
+          text-shadow: 0 2px 6px rgba(0,0,0,.35); transition: opacity .6s; }
+  #back { position: fixed; bottom: 14px; left: 14px; font: 500 14px system-ui, sans-serif;
+          color: rgba(255,255,255,.7); text-decoration: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">Tap the blob!</div>
+<a id="back" href="../index.html">&larr; Home</a>
+<script>
+(() => {
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const hint = document.getElementById('hint');
+  let W, H, dpr, R, rock;
+
+  // ---------- Soft-body blob ----------
+  const N = 28;
+  const off = new Float32Array(N);   // radial offset (fraction of R)
+  const vel = new Float32Array(N);
+  const blob = {
+    x: 0, y: 0, vx: 0, vy: 0,
+    tx: 0, ty: 0, scale: 1,
+    state: 'wander', timer: 0, wanderT: 0,
+    taps: 0, limit: 4, lastTap: -10, ouch: 0,
+    look: { x: 0, y: 0 }, finPhase: 0,
+  };
+  const bubbles = [];
+  const ripples = [];
+  const motes = [];
+  let pointer = null;
+  let time = 0;
+  let rockShake = 0;
+
+  function layout() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    R = Math.min(W, H) * 0.17;
+    const rw = Math.max(R * 3, Math.min(W * 0.34, R * 3.6));
+    const rh = R * 2.3;
+    rock = { x: W - rw * 0.42, y: H - rh * 0.42, w: rw, h: rh };
+    rock.top = rock.y - rh / 2;
+    if (!blob.x) { blob.x = W / 2; blob.y = H / 2; blob.tx = W / 2; blob.ty = H / 2; }
+  }
+  window.addEventListener('resize', layout);
+  layout();
+
+  for (let i = 0; i < 40; i++) motes.push({ x: Math.random(), y: Math.random(), s: Math.random() * 2 + .5, v: Math.random() * .01 + .004 });
+
+  // ---------- Sound ----------
+  let ac = null;
+  function boing(pitch = 1, scared = false) {
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      const t = ac.currentTime;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = scared ? 'triangle' : 'sine';
+      const f = 300 * pitch;
+      o.frequency.setValueAtTime(f, t);
+      if (scared) o.frequency.exponentialRampToValueAtTime(f * 3, t + .25);
+      else { o.frequency.exponentialRampToValueAtTime(f * 0.5, t + .12); o.frequency.exponentialRampToValueAtTime(f * 0.9, t + .25); }
+      g.gain.setValueAtTime(.0001, t);
+      g.gain.exponentialRampToValueAtTime(.25, t + .01);
+      g.gain.exponentialRampToValueAtTime(.0001, t + .35);
+      o.connect(g).connect(ac.destination);
+      o.start(t); o.stop(t + .4);
+    } catch (e) {}
+  }
+
+  // ---------- Input ----------
+  function pos(e) { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+  cv.addEventListener('pointermove', e => { pointer = pos(e); });
+  cv.addEventListener('pointerleave', () => { pointer = null; });
+  cv.addEventListener('pointerdown', e => {
+    const p = pos(e); pointer = p;
+    ripples.push({ x: p.x, y: p.y, t: 0 });
+    const dx = p.x - blob.x, dy = p.y - blob.y;
+    const d = Math.hypot(dx, dy);
+    const hidden = blob.state === 'hide' || blob.state === 'flee';
+    const inRock = Math.abs(p.x - rock.x) < rock.w / 2 && Math.abs(p.y - rock.y) < rock.h / 2;
+
+    if (hidden || (blob.state === 'peek' && inRock)) {
+      if (inRock) { rockShake = 1; boing(0.6); if (blob.state === 'peek') goHide(); }
+      return;
+    }
+    if (d < R * blob.scale * 1.15) poke(p, dx, dy, d);
+  });
+
+  function poke(p, dx, dy, d) {
+    const ang = Math.atan2(dy, dx);
+    const strength = 0.55;
+    for (let i = 0; i < N; i++) {
+      const a = (i / N) * Math.PI * 2;
+      let diff = Math.abs(((a - ang + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+      const fall = Math.exp(-(diff * diff) / 0.35);
+      vel[i] -= strength * 9 * fall;
+      vel[i] += strength * 2.2 * (1 - fall) * (Math.random() * .6 + .4);
+    }
+    // push the body away a little
+    blob.vx -= dx / Math.max(d, 1) * 120;
+    blob.vy -= dy / Math.max(d, 1) * 120;
+    blob.lastTap = time;
+    blob.ouch = 1;
+    blob.taps++;
+    hint.style.opacity = 0;
+
+    if (blob.state === 'peek') { goHide(); boing(1.6, true); return; }
+    if (blob.taps >= blob.limit) {
+      blob.state = 'flee';
+      boing(1.4, true);
+    } else {
+      boing(1 + blob.taps * 0.15);
+    }
+  }
+
+  function goHide() {
+    blob.state = 'flee';
+  }
+
+  // ---------- Simulation ----------
+  function hidePoint() { return { x: rock.x + rock.w * 0.05, y: rock.y + rock.h * 0.08 }; }
+  function peekPoint() { return { x: rock.x - rock.w * 0.12, y: rock.top + R * 0.12 }; }
+
+  function pickWander() {
+    const rx = Math.min(W * 0.22, W / 2 - R * 1.4);
+    const ry = Math.min(H * 0.18, H / 2 - R * 1.4);
+    const a = Math.random() * Math.PI * 2, m = Math.sqrt(Math.random());
+    blob.tx = W / 2 + Math.cos(a) * rx * m;
+    blob.ty = H / 2 + Math.sin(a) * Math.max(ry, 0) * m;
+    blob.wanderT = 1.8 + Math.random() * 2.2;
+  }
+
+  function step(dt) {
+    time += dt;
+    blob.ouch = Math.max(0, blob.ouch - dt * 2.2);
+    rockShake = Math.max(0, rockShake - dt * 3);
+
+    // annoyance slowly fades if you leave it alone
+    if (blob.state === 'wander' && blob.taps > 0 && time - blob.lastTap > 4) {
+      blob.taps--; blob.lastTap = time - 2;
+    }
+
+    let maxSpeed = 70, accel = 2.2, targetScale = 1;
+    switch (blob.state) {
+      case 'wander':
+        blob.wanderT -= dt;
+        if (blob.wanderT <= 0) pickWander();
+        break;
+      case 'flee': {
+        const hp = hidePoint();
+        blob.tx = hp.x; blob.ty = hp.y;
+        maxSpeed = 900; accel = 7; targetScale = 0.72;
+        if (Math.random() < dt * 30) spawnBubble(blob.x, blob.y, true);
+        if (Math.hypot(blob.x - hp.x, blob.y - hp.y) < R * 0.25) {
+          blob.state = 'hide'; blob.timer = 3 + Math.random() * 2;
+        }
+        break;
+      }
+      case 'hide':
+        targetScale = 0.72; maxSpeed = 60;
+        blob.timer -= dt;
+        if (Math.random() < dt * 0.8) spawnBubble(rock.x + (Math.random() - .5) * rock.w * .4, rock.top, false);
+        if (blob.timer <= 0) { blob.state = 'peek'; blob.timer = 4; }
+        break;
+      case 'peek': {
+        const pp = peekPoint();
+        blob.tx = pp.x; blob.ty = pp.y;
+        targetScale = 0.72; maxSpeed = 160; accel = 3;
+        blob.timer -= dt;
+        if (blob.timer <= 0) { blob.state = 'wander'; blob.taps = 0; blob.limit = 3 + Math.floor(Math.random() * 3); pickWander(); }
+        break;
+      }
+    }
+
+    // steering
+    const dx = blob.tx - blob.x, dy = blob.ty - blob.y;
+    const d = Math.hypot(dx, dy);
+    const desired = Math.min(maxSpeed, d * 1.6);
+    const dvx = d > 0.5 ? dx / d * desired : 0, dvy = d > 0.5 ? dy / d * desired : 0;
+    blob.vx += (dvx - blob.vx) * Math.min(1, accel * dt);
+    blob.vy += (dvy - blob.vy) * Math.min(1, accel * dt);
+    // gentle bobbing when calm
+    if (blob.state === 'wander') blob.vy += Math.sin(time * 1.7) * 14 * dt;
+    blob.x += blob.vx * dt; blob.y += blob.vy * dt;
+    blob.scale += (targetScale - blob.scale) * Math.min(1, dt * 3);
+
+    const speed = Math.hypot(blob.vx, blob.vy);
+    blob.finPhase += dt * (5 + speed * 0.05);
+
+    // swim pulse drives the membrane
+    const pulse = blob.state === 'flee' ? 0.05 : 0.018;
+    // soft-body springs with neighbour coupling (makes waves travel around)
+    for (let i = 0; i < N; i++) {
+      const l = off[(i - 1 + N) % N], r = off[(i + 1) % N];
+      const target = Math.sin(time * 3 + i * 0.9) * pulse * 0.5;
+      const acc = -110 * (off[i] - target) + 60 * (l + r - 2 * off[i]) - 4.5 * vel[i];
+      vel[i] += acc * dt;
+    }
+    for (let i = 0; i < N; i++) {
+      off[i] += vel[i] * dt;
+      off[i] = Math.max(-0.45, Math.min(0.45, off[i]));
+    }
+
+    // eyes look at pointer, or where it's going, or around when peeking
+    let lx, ly;
+    if (blob.state === 'peek') { lx = Math.sin(time * 2.2) * 1; ly = -0.2; }
+    else if (blob.state === 'flee') { lx = blob.vx / (speed || 1); ly = blob.vy / (speed || 1); }
+    else if (pointer) {
+      const px = pointer.x - blob.x, py = pointer.y - blob.y, pd = Math.hypot(px, py) || 1;
+      const m = Math.min(1, pd / (R * 2));
+      lx = px / pd * m; ly = py / pd * m;
+    } else { lx = blob.vx / 80; ly = blob.vy / 80; }
+    blob.look.x += (lx - blob.look.x) * Math.min(1, dt * 8);
+    blob.look.y += (ly - blob.look.y) * Math.min(1, dt * 8);
+
+    // bubbles & ripples
+    if (Math.random() < dt * 1.2 && blob.state === 'wander') spawnBubble(blob.x + (Math.random() - .5) * R, blob.y - R * 0.8, false);
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      b.y -= b.v * dt; b.x += Math.sin(time * 3 + b.p) * 12 * dt; b.life -= dt;
+      if (b.y < -20 || b.life <= 0) bubbles.splice(i, 1);
+    }
+    for (let i = ripples.length - 1; i >= 0; i--) { ripples[i].t += dt; if (ripples[i].t > .6) ripples.splice(i, 1); }
+    for (const m of motes) { m.y -= m.v * dt; m.x += Math.sin(time + m.s * 9) * .002 * dt; if (m.y < 0) { m.y = 1; m.x = Math.random(); } }
+  }
+
+  function spawnBubble(x, y, fast) {
+    bubbles.push({ x, y, r: (fast ? 3 : 2) + Math.random() * (fast ? 7 : 5), v: (fast ? 90 : 40) + Math.random() * 50, p: Math.random() * 9, life: 6 });
+  }
+
+  // ---------- Drawing ----------
+  function shape() {
+    const pts = [];
+    const s = R * blob.scale;
+    const speed = Math.hypot(blob.vx, blob.vy);
+    const stretch = Math.min(0.28, speed / 2200);
+    const dir = Math.atan2(blob.vy, blob.vx);
+    const cd = Math.cos(dir), sd = Math.sin(dir);
+    const breathe = 1 + Math.sin(time * 2) * 0.02;
+    for (let i = 0; i < N; i++) {
+      const a = (i / N) * Math.PI * 2;
+      const rr = s * (1 + off[i]) * breathe;
+      let x = Math.cos(a) * rr, y = Math.sin(a) * rr * 0.92;
+      // squash & stretch along the swim direction
+      const u = x * cd + y * sd, v = -x * sd + y * cd;
+      const u2 = u * (1 + stretch), v2 = v * (1 - stretch * 0.6);
+      x = u2 * cd - v2 * sd; y = u2 * sd + v2 * cd;
+      pts.push({ x: blob.x + x, y: blob.y + y });
+    }
+    return pts;
+  }
+
+  function smoothPath(pts) {
+    ctx.beginPath();
+    const n = pts.length;
+    let mx = (pts[n - 1].x + pts[0].x) / 2, my = (pts[n - 1].y + pts[0].y) / 2;
+    ctx.moveTo(mx, my);
+    for (let i = 0; i < n; i++) {
+      const p = pts[i], q = pts[(i + 1) % n];
+      ctx.quadraticCurveTo(p.x, p.y, (p.x + q.x) / 2, (p.y + q.y) / 2);
+    }
+    ctx.closePath();
+  }
+
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#1b8fbf'); g.addColorStop(0.55, '#0b4f7a'); g.addColorStop(1, '#062a44');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+    // light rays
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 5; i++) {
+      const x = W * (0.1 + i * 0.22) + Math.sin(time * 0.3 + i) * 40;
+      const rg = ctx.createLinearGradient(0, 0, 0, H * 0.8);
+      rg.addColorStop(0, 'rgba(180,230,255,0.10)'); rg.addColorStop(1, 'rgba(180,230,255,0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath(); ctx.moveTo(x - 30, 0); ctx.lineTo(x + 30, 0); ctx.lineTo(x + 160, H * 0.8); ctx.lineTo(x + 40, H * 0.8); ctx.fill();
+    }
+    ctx.restore();
+
+    // floating specks
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    for (const m of motes) { ctx.beginPath(); ctx.arc(m.x * W, m.y * H, m.s, 0, 7); ctx.fill(); }
+
+    // sand
+    const sy = H - Math.min(H * 0.1, 90);
+    ctx.fillStyle = '#c9a86a';
+    ctx.beginPath(); ctx.moveTo(0, H);
+    for (let x = 0; x <= W + 20; x += 20) ctx.lineTo(x, sy + Math.sin(x * 0.012) * 10);
+    ctx.lineTo(W, H); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.08)';
+    ctx.fillRect(0, sy + 20, W, H);
+
+    // seaweed on the left
+    for (let k = 0; k < 4; k++) seaweed(W * 0.06 + k * 26, sy + 8, H * (0.25 + (k % 2) * 0.1), k);
+  }
+
+  function seaweed(x, y, h, k) {
+    ctx.strokeStyle = k % 2 ? '#2f9e5a' : '#3bb86a';
+    ctx.lineWidth = 9; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x, y);
+    for (let i = 1; i <= 10; i++) {
+      const t = i / 10;
+      ctx.lineTo(x + Math.sin(time * 1.3 + t * 4 + k) * 16 * t, y - h * t);
+    }
+    ctx.stroke();
+  }
+
+  function drawFins(s) {
+    const flap = Math.sin(blob.finPhase) * 0.5;
+    ctx.fillStyle = '#c86fc9';
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.translate(blob.x + side * s * 0.88, blob.y + s * 0.15);
+      ctx.rotate(side * (0.5 + flap));
+      ctx.beginPath(); ctx.ellipse(side * s * 0.22, 0, s * 0.3, s * 0.13, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawBlob() {
+    const s = R * blob.scale;
+    // shadow on sand
+    if (blob.state === 'wander') {
+      ctx.fillStyle = 'rgba(0,0,0,0.12)';
+      ctx.beginPath(); ctx.ellipse(blob.x, H - Math.min(H * 0.1, 90) + 20, s * 0.9, s * 0.15, 0, 0, 7); ctx.fill();
+    }
+    drawFins(s);
+    const pts = shape();
+    smoothPath(pts);
+    const g = ctx.createRadialGradient(blob.x - s * .35, blob.y - s * .45, s * .1, blob.x, blob.y, s * 1.25);
+    const flash = blob.ouch;
+    g.addColorStop(0, `rgb(${255},${Math.round(200 - flash * 40)},${Math.round(240 - flash * 60)})`);
+    g.addColorStop(0.6, `rgb(${Math.round(235 + flash * 20)},${Math.round(120 - flash * 30)},${Math.round(215 - flash * 60)})`);
+    g.addColorStop(1, '#8b3fa8');
+    ctx.fillStyle = g; ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(90,20,110,0.35)'; ctx.stroke();
+
+    // shine
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.beginPath(); ctx.ellipse(blob.x - s * .4, blob.y - s * .5, s * .22, s * .12, -0.6, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(blob.x - s * .15, blob.y - s * .66, s * .05, 0, 7); ctx.fill();
+
+    drawFace(s);
+  }
+
+  function drawFace(s) {
+    const ex = s * 0.32, ey = -s * 0.12;
+    const lx = blob.look.x * s * 0.08, ly = blob.look.y * s * 0.08;
+    const cx = blob.x + lx * 0.6, cy = blob.y + ly * 0.6;
+    const hurt = time - blob.lastTap < 0.35;
+    const scared = blob.state === 'flee' || blob.state === 'hide' || blob.state === 'peek';
+    const grumpy = !scared && blob.taps >= blob.limit - 1 && blob.taps > 0;
+
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (const side of [-1, 1]) {
+      const x = cx + side * ex, y = cy + ey;
+      if (hurt) {
+        // squeezed shut > <
+        ctx.strokeStyle = '#3a1046'; ctx.lineWidth = s * 0.06;
+        ctx.beginPath();
+        ctx.moveTo(x - side * s * 0.1, y - s * 0.08);
+        ctx.lineTo(x + side * s * 0.06, y);
+        ctx.lineTo(x - side * s * 0.1, y + s * 0.08);
+        ctx.stroke();
+        continue;
+      }
+      const er = s * (scared ? 0.17 : 0.15);
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.ellipse(x, y, er, er * 1.12, 0, 0, 7); ctx.fill();
+      const pr = scared ? er * 0.35 : er * 0.55;
+      ctx.fillStyle = '#2a0b33';
+      ctx.beginPath(); ctx.arc(x + lx, y + ly, pr, 0, 7); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(x + lx - pr * .35, y + ly - pr * .35, pr * .35, 0, 7); ctx.fill();
+      if (grumpy) {
+        // angry brow
+        ctx.strokeStyle = '#3a1046'; ctx.lineWidth = s * 0.05;
+        ctx.beginPath(); ctx.moveTo(x - side * er, y - er * 1.4); ctx.lineTo(x + side * er * 0.6, y - er * 0.95); ctx.stroke();
+      }
+    }
+
+    // cheeks
+    ctx.fillStyle = `rgba(255,90,140,${0.35 + blob.ouch * 0.4})`;
+    for (const side of [-1, 1]) { ctx.beginPath(); ctx.ellipse(cx + side * s * 0.52, cy + s * 0.12, s * 0.1, s * 0.06, 0, 0, 7); ctx.fill(); }
+
+    // mouth
+    const my = cy + s * 0.2;
+    ctx.strokeStyle = '#3a1046'; ctx.lineWidth = s * 0.05; ctx.fillStyle = '#5a1530';
+    ctx.beginPath();
+    if (scared || hurt) {
+      ctx.ellipse(cx, my + s * 0.03, s * 0.07, s * 0.09, 0, 0, 7); ctx.fill();
+    } else if (grumpy) {
+      ctx.moveTo(cx - s * .1, my + s * .05); ctx.quadraticCurveTo(cx, my - s * .04, cx + s * .1, my + s * .05); ctx.stroke();
+    } else if (blob.taps > 0) {
+      ctx.moveTo(cx - s * .08, my + s * .02); ctx.lineTo(cx + s * .08, my + s * .02); ctx.stroke();
+    } else {
+      ctx.moveTo(cx - s * .12, my); ctx.quadraticCurveTo(cx, my + s * .12, cx + s * .12, my); ctx.stroke();
+    }
+  }
+
+  function drawRock() {
+    const sh = Math.sin(time * 60) * rockShake * 5;
+    const { x, y, w, h } = rock;
+    ctx.save(); ctx.translate(x + sh, y);
+    const g = ctx.createLinearGradient(0, -h / 2, 0, h / 2);
+    g.addColorStop(0, '#7d8a96'); g.addColorStop(1, '#3d4852');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, h / 2);
+    ctx.bezierCurveTo(-w * .55, -h * .05, -w * .38, -h * .5, -w * .1, -h * .5);
+    ctx.bezierCurveTo(w * .15, -h * .56, w * .45, -h * .4, w * .5, -h * .05);
+    ctx.bezierCurveTo(w * .56, h * .2, w * .55, h * .4, w * .5, h / 2);
+    ctx.closePath(); ctx.fill();
+    // highlights & moss
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.beginPath(); ctx.ellipse(-w * .15, -h * .32, w * .18, h * .06, -0.2, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(60,160,90,0.55)';
+    ctx.beginPath(); ctx.ellipse(w * .12, -h * .44, w * .14, h * .05, 0.15, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.12)';
+    ctx.beginPath(); ctx.arc(w * .2, h * .05, w * .05, 0, 7); ctx.arc(-w * .22, h * .15, w * .035, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBubbles() {
+    ctx.lineWidth = 1.5;
+    for (const b of bubbles) {
+      ctx.strokeStyle = 'rgba(220,245,255,0.7)'; ctx.fillStyle = 'rgba(220,245,255,0.15)';
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 7); ctx.fill(); ctx.stroke();
+    }
+    for (const r of ripples) {
+      ctx.strokeStyle = `rgba(255,255,255,${0.6 * (1 - r.t / .6)})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(r.x, r.y, 8 + r.t * 70, 0, 7); ctx.stroke();
+    }
+  }
+
+  // ---------- Loop ----------
+  window.blob = blob;
+  let last = performance.now();
+  pickWander();
+  function frame(now) {
+    let dt = Math.min(0.05, (now - last) / 1000); last = now;
+    // fixed substeps keep the springs stable
+    const sub = 3;
+    for (let i = 0; i < sub; i++) step(dt / sub);
+    drawBackground();
+    drawBlob();
+    drawRock();       // drawn after the blob so it can hide behind it
+    drawBubbles();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
